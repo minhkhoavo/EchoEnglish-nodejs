@@ -59,12 +59,15 @@ export class GoogleGenAIClient {
         });
     }
 
-    public getModel(model?: string): ChatGoogleGenerativeAI {
+    public getModel(
+        model?: string,
+        overrides?: { temperature?: number; maxRetries?: number }
+    ): ChatGoogleGenerativeAI {
         return new ChatGoogleGenerativeAI({
             model: model ?? this.modelName,
-            temperature: 0.2,
+            temperature: overrides?.temperature ?? 0.2,
             apiKey,
-            maxRetries: 4,
+            maxRetries: overrides?.maxRetries ?? 4,
         });
     }
 

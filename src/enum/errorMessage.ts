@@ -50,6 +50,18 @@ export const ErrorMessage = {
 
     /* Flashcard eror */
     FLASHCARD_NOT_FOUND: { message: 'Flashcard not found', status: 404 },
+    PRACTICE_SENTENCE_NOT_FOUND: {
+        message: 'Practice sentence not found',
+        status: 404,
+    },
+    PRACTICE_INVALID_REQUEST: {
+        message: 'Invalid practice request',
+        status: 400,
+    },
+    PRACTICE_AI_UNAVAILABLE: {
+        message: 'AI feedback is temporarily unavailable, please try again',
+        status: 503,
+    },
     FRONT_REQUIRED: { message: 'Front is required', status: 400 },
     BACK_REQUIRED: { message: 'Back is required', status: 400 },
     CATEGORY_REQUIRED: { message: 'Category is required', status: 400 },
