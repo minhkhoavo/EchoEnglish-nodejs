@@ -22,6 +22,21 @@ export interface GeneratedSentence {
     references: string[];
 }
 
+export interface DiscoverInput {
+    topic: string;
+    level: 'easy' | 'medium' | 'hard';
+    count: number;
+    /** Words the learner already has (never suggest these). */
+    exclude: string[];
+}
+
+export interface DiscoveredWord {
+    word: string;
+    meaning: string;
+    phonetic: string;
+    sentence: GeneratedSentence;
+}
+
 export interface GradeAnswerInput {
     vi: string;
     answer: string;
@@ -103,6 +118,17 @@ const gradeSchema = z.object({
     corrected: z.string().optional().default(''),
 });
 
+const discoverSchema = z.object({
+    words: z.array(z.unknown()).default([]),
+});
+
+const discoveredWordSchema = z.object({
+    word: z.string().min(1),
+    meaning: z.string().min(1),
+    phonetic: z.string().optional().default(''),
+    sentence: sentenceSchema,
+});
+
 const DEFAULT_SCORE = { correct: 92, almost: 62, incorrect: 20 } as const;
 
 const clip = (value: string, max: number) => value.trim().slice(0, max);
@@ -167,6 +193,49 @@ export class PracticeSentenceAIService {
             result.set(item.id, sentences);
         }
         return result;
+    }
+
+    /**
+     * The AI proposes new vocabulary (not tied to any flashcard) together
+     * with one exercise sentence per word. One LLM call for the whole batch.
+     */
+    async discoverWords(input: DiscoverInput): Promise<DiscoveredWord[]> {
+        const template = await promptManagerService.loadTemplate(
+            'flashcard/practice_discover'
+        );
+        const prompt = fill(template, {
+            count: String(input.count),
+            request: JSON.stringify({
+                topic: clip(input.topic, 60),
+                level: input.level,
+                count: input.count,
+                exclude: input.exclude.map((w) => clip(w, 60)),
+            }),
+        });
+
+        const chain = this.client
+            .getModel(undefined, { temperature: 0.8, maxRetries: MAX_RETRIES })
+            .pipe(new JsonOutputParser<Record<string, unknown>>());
+        const raw = await chain.invoke(prompt, {
+            signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
+        });
+
+        const parsed = discoverSchema.safeParse(raw);
+        if (!parsed.success) {
+            throw new Error('Practice discovery returned bad JSON');
+        }
+        const words: DiscoveredWord[] = [];
+        for (const candidate of parsed.data.words) {
+            const w = discoveredWordSchema.safeParse(candidate);
+            if (!w.success) continue;
+            words.push({
+                word: clip(w.data.word, 60),
+                meaning: clip(w.data.meaning, 200),
+                phonetic: clip(w.data.phonetic, 40),
+                sentence: w.data.sentence,
+            });
+        }
+        return words;
     }
 
     /**

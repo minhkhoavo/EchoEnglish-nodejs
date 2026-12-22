@@ -17,10 +17,14 @@ const chunkSchema = new Schema(
 
 const practiceSentenceSchema = new Schema(
     {
+        // Missing for AI-suggested ("discovered") words the learner has not
+        // saved as a flashcard.
         flashcard: {
             type: Schema.Types.ObjectId,
             ref: 'Flashcard',
-            required: true,
+            required: function (this: { discovered?: boolean }) {
+                return !this.discovered;
+            },
         },
         createBy: {
             type: Schema.Types.ObjectId,
@@ -33,6 +37,12 @@ const practiceSentenceSchema = new Schema(
         vi: { type: String, required: true, trim: true },
         chunks: { type: [chunkSchema], default: [] },
         references: { type: [String], default: [] },
+        // Discovered words carry their own card data and expire (TTL).
+        discovered: { type: Boolean, default: false },
+        front: { type: String, trim: true },
+        meaning: { type: String, trim: true },
+        phonetic: { type: String, trim: true },
+        expireAt: { type: Date },
         usedCount: { type: Number, default: 0 },
         lastServedAt: { type: Date },
     },
@@ -40,6 +50,7 @@ const practiceSentenceSchema = new Schema(
 );
 
 practiceSentenceSchema.index({ flashcard: 1, createBy: 1 });
+practiceSentenceSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0 });
 
 setBaseOptions(practiceSentenceSchema);
 

@@ -23,6 +23,11 @@ router.post(
     PracticeSentenceController.getSentences
 );
 router.post(
+    '/practice/discover',
+    practiceGenerationLimiter,
+    PracticeSentenceController.discover
+);
+router.post(
     '/practice/check',
     practiceCheckLimiter,
     PracticeSentenceController.check

@@ -2,7 +2,11 @@ import { PracticeSentenceAIService } from '~/ai/service/practiceSentenceAIServic
 
 jest.mock('~/ai/service/PromptManagerService.js', () => ({
     promptManagerService: {
-        loadTemplate: jest.fn().mockResolvedValue('PROMPT {{payload}}'),
+        loadTemplate: jest.fn(async (name: string) =>
+            name.includes('discover')
+                ? 'PROMPT {{count}} {{request}}'
+                : 'PROMPT {{payload}}'
+        ),
     },
 }));
 
@@ -123,5 +127,46 @@ describe('PracticeSentenceAIService.gradeAnswer', () => {
     it('rejects output without a usable verdict', async () => {
         const { service } = serviceReturning({ feedback: 'hi' });
         await expect(service.gradeAnswer(input)).rejects.toThrow('bad JSON');
+    });
+});
+
+describe('PracticeSentenceAIService.discoverWords', () => {
+    const request = {
+        topic: 'finance',
+        level: 'medium' as const,
+        count: 2,
+        exclude: ['contract'],
+    };
+    const entry = (over: Record<string, unknown> = {}) => ({
+        word: 'invoice',
+        meaning: 'hoá đơn',
+        phonetic: '/ˈɪnvɔɪs/',
+        sentence: {
+            vi: 'Vui lòng gửi hoá đơn.',
+            chunks: [{ vi: 'hoá đơn', en: 'invoice', isTarget: true }],
+            references: ['Please send the invoice.'],
+        },
+        ...over,
+    });
+
+    it('returns validated words and sends the request as JSON data', async () => {
+        const { service, invoke } = serviceReturning({
+            words: [entry(), { word: 'broken' }, entry({ word: 'tariff' })],
+        });
+        const words = await service.discoverWords(request);
+        expect(words.map((w) => w.word)).toEqual(['invoice', 'tariff']);
+        expect(words[0].sentence.references).toEqual([
+            'Please send the invoice.',
+        ]);
+        const prompt = invoke.mock.calls[0][0] as string;
+        expect(prompt).toContain('"exclude":["contract"]');
+        expect(prompt).toContain('"topic":"finance"');
+    });
+
+    it('rejects a reply that is not a list of words', async () => {
+        const { service } = serviceReturning({ words: 'nope' });
+        await expect(service.discoverWords(request)).rejects.toThrow(
+            'bad JSON'
+        );
     });
 });

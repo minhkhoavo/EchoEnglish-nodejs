@@ -24,6 +24,19 @@ class PracticeSentenceController {
             .json(new ApiResponse(SuccessMessage.GET_SUCCESS, result));
     };
 
+    /** POST /flashcards/practice/discover  { topic?, level?, count? } */
+    public discover = async (req: Request, res: Response) => {
+        const userId = this.requireUser(req);
+        const result = await practiceSentenceService.discover(userId, {
+            topic: req.body?.topic,
+            level: req.body?.level,
+            count: req.body?.count,
+        });
+        return res
+            .status(200)
+            .json(new ApiResponse(SuccessMessage.GET_SUCCESS, result));
+    };
+
     /** POST /flashcards/practice/check  { itemId, answer, revealedTarget? } (AI-graded) */
     public check = async (req: Request, res: Response) => {
         const userId = this.requireUser(req);

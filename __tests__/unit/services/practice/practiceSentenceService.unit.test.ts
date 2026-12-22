@@ -55,7 +55,11 @@ const generated = (over: any = {}) => ({
 });
 
 describe('PracticeSentenceService', () => {
-    let ai: { generateSentences: jest.Mock; gradeAnswer: jest.Mock };
+    let ai: {
+        generateSentences: jest.Mock;
+        gradeAnswer: jest.Mock;
+        discoverWords: jest.Mock;
+    };
     let service: PracticeSentenceService;
 
     beforeEach(() => {
@@ -63,6 +67,7 @@ describe('PracticeSentenceService', () => {
         ai = {
             generateSentences: jest.fn(),
             gradeAnswer: jest.fn(),
+            discoverWords: jest.fn(),
         };
         service = new PracticeSentenceService(ai);
         (mockedSentence.updateMany as jest.Mock).mockResolvedValue({});
@@ -326,6 +331,182 @@ describe('PracticeSentenceService', () => {
             await service.getPracticeSentences(USER, [String(food._id)]);
             later.mockRestore();
             expect(ai.generateSentences).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    describe('discover (AI picks new words)', () => {
+        const word = (over: any = {}) => ({
+            word: 'invoice',
+            meaning: 'hoá đơn',
+            phonetic: '/ˈɪnvɔɪs/',
+            sentence: generated({
+                vi: 'Vui lòng gửi hoá đơn trước thứ Sáu.',
+                chunks: [
+                    { vi: 'Vui lòng', en: 'please', isTarget: false },
+                    { vi: 'gửi', en: 'send', isTarget: false },
+                    { vi: 'hoá đơn', en: 'invoice', isTarget: true },
+                    {
+                        vi: 'trước thứ Sáu.',
+                        en: 'before friday',
+                        isTarget: false,
+                    },
+                ],
+                references: ['Please send the invoice before Friday.'],
+            }),
+            ...over,
+        });
+
+        beforeEach(() => {
+            (mockedFlashcard.find as jest.Mock).mockReturnValue({
+                select: () => ({
+                    sort: () => ({
+                        limit: () => ({
+                            lean: () =>
+                                Promise.resolve([
+                                    { front: 'contract' },
+                                    { front: ' Deadline ' },
+                                ]),
+                        }),
+                    }),
+                }),
+            });
+        });
+
+        it('asks the AI for new words, excluding what the user owns', async () => {
+            ai.discoverWords.mockResolvedValue([word()]);
+            const res = await service.discover(USER, {
+                topic: ' finance ',
+                level: 'hard',
+                count: 3,
+            });
+            expect(ai.discoverWords).toHaveBeenCalledWith({
+                topic: 'finance',
+                level: 'hard',
+                count: 3,
+                exclude: ['contract', ' Deadline '],
+            });
+            expect(res.items).toHaveLength(1);
+            expect(res.items[0]).toMatchObject({
+                vi: 'Vui lòng gửi hoá đơn trước thứ Sáu.',
+                word: {
+                    front: 'invoice',
+                    meaning: 'hoá đơn',
+                    phonetic: '/ˈɪnvɔɪs/',
+                },
+                targetHint: { firstLetter: 'i', length: 7, words: 1 },
+            });
+            expect(res.items[0].flashcardId).toBe(
+                `discover:${res.items[0].itemId}`
+            );
+        });
+
+        it('stores suggestions without a flashcard and lets them expire', async () => {
+            ai.discoverWords.mockResolvedValue([word()]);
+            await service.discover(USER, {});
+            const saved = (mockedSentence.insertMany as jest.Mock).mock
+                .calls[0][0][0];
+            expect(saved).toMatchObject({
+                discovered: true,
+                word: 'invoice',
+                front: 'invoice',
+                meaning: 'hoá đơn',
+                createBy: USER,
+            });
+            expect(saved.flashcard).toBeUndefined();
+            expect(saved.expireAt.getTime()).toBeGreaterThan(Date.now());
+        });
+
+        it('drops words the user already has, duplicates and unusable output', async () => {
+            ai.discoverWords.mockResolvedValue([
+                word({ word: 'Contract' }), // already owned (case-insensitive)
+                word({ word: 'invoice' }),
+                word({ word: 'Invoice' }), // duplicate
+                word({ word: 'tariff', meaning: ' ' }), // no meaning
+                word({
+                    word: 'quota',
+                    sentence: generated({ references: [] }),
+                }),
+            ]);
+            const res = await service.discover(USER, { count: 5 });
+            expect(res.items.map((i) => i.word.front)).toEqual(['invoice']);
+        });
+
+        it('returns at most the requested count', async () => {
+            ai.discoverWords.mockResolvedValue([
+                word({ word: 'invoice' }),
+                word({ word: 'tariff' }),
+                word({ word: 'quota' }),
+            ]);
+            const res = await service.discover(USER, { count: 2 });
+            expect(res.items).toHaveLength(2);
+        });
+
+        it.each([
+            ['bad level', { level: 'expert' }],
+            ['count 0', { count: 0 }],
+            ['count too high', { count: 9 }],
+            ['fractional count', { count: 2.5 }],
+            ['topic too long', { topic: 'x'.repeat(61) }],
+        ])('rejects %s without calling the AI', async (_l, input) => {
+            await expect(service.discover(USER, input)).rejects.toMatchObject({
+                status: 400,
+            });
+            expect(ai.discoverWords).not.toHaveBeenCalled();
+        });
+
+        it('is a retryable 503 when the AI fails or gives nothing usable', async () => {
+            jest.spyOn(console, 'error').mockImplementation(() => undefined);
+            ai.discoverWords.mockRejectedValue(new Error('402'));
+            await expect(service.discover(USER, {})).rejects.toMatchObject({
+                status: 503,
+            });
+            // The breaker now stops hammering a dead model.
+            await expect(service.discover(USER, {})).rejects.toMatchObject({
+                status: 503,
+            });
+            expect(ai.discoverWords).toHaveBeenCalledTimes(1);
+        });
+
+        it('503s when every suggestion is filtered out', async () => {
+            ai.discoverWords.mockResolvedValue([word({ word: 'contract' })]);
+            await expect(service.discover(USER, {})).rejects.toMatchObject({
+                status: 503,
+            });
+        });
+
+        it('grades a suggested word using its own meaning (no flashcard)', async () => {
+            (mockedSentence.findOne as jest.Mock).mockReturnValue(
+                queryResult({
+                    _id: oid(),
+                    word: 'invoice',
+                    vi: 'Vui lòng gửi hoá đơn.',
+                    references: ['Please send the invoice.'],
+                    meaning: 'hoá đơn',
+                    discovered: true,
+                })
+            );
+            ai.gradeAnswer.mockResolvedValue({
+                verdict: 'correct',
+                usedTarget: true,
+                score: 90,
+                feedback: 'Tốt',
+                strengths: [],
+                mistakes: [],
+                corrected: 'Please send the invoice.',
+            });
+            await service.checkAnswer(
+                USER,
+                String(oid()),
+                'Please send the invoice.',
+                false
+            );
+            expect(mockedFlashcard.findOne).not.toHaveBeenCalled();
+            expect(ai.gradeAnswer).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    targetWord: 'invoice',
+                    targetMeaning: 'hoá đơn',
+                })
+            );
         });
     });
 

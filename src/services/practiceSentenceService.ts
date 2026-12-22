@@ -40,7 +40,12 @@ interface CardLean {
 
 interface StoredSentence {
     _id: mongoose.Types.ObjectId;
-    flashcard: mongoose.Types.ObjectId;
+    flashcard?: mongoose.Types.ObjectId;
+    /** Only for AI-suggested words that are not flashcards (yet). */
+    front?: string;
+    meaning?: string;
+    phonetic?: string;
+    discovered?: boolean;
     word: string;
     vi: string;
     chunks: Array<{ vi: string; en?: string; isTarget?: boolean }>;
@@ -58,6 +63,21 @@ export interface PracticeItemDTO {
     targetHint: { firstLetter: string; length: number; words: number };
 }
 
+export interface DiscoveredItemDTO extends PracticeItemDTO {
+    /** The suggested word, so the client can show it as a card. */
+    word: { front: string; meaning: string; phonetic: string };
+}
+
+export const DISCOVER_LEVELS = ['easy', 'medium', 'hard'] as const;
+export type DiscoverLevel = (typeof DISCOVER_LEVELS)[number];
+const MAX_DISCOVER = 8;
+const DEFAULT_DISCOVER = 5;
+const MAX_TOPIC_LENGTH = 60;
+/** How long an unsaved suggestion stays gradable. */
+const DISCOVER_TTL_MS = 24 * 60 * 60 * 1000;
+/** Own words sent to the model so it avoids them (all are filtered after). */
+const EXCLUDE_IN_PROMPT = 80;
+
 export const normalizeWord = (front: string) => normalizeText(front);
 
 const isValidId = (id: unknown): id is string =>
@@ -69,7 +89,7 @@ class PracticeSentenceService {
     constructor(
         private readonly ai: Pick<
             PracticeSentenceAIService,
-            'generateSentences' | 'gradeAnswer'
+            'generateSentences' | 'gradeAnswer' | 'discoverWords'
         > = practiceSentenceAIService
     ) {}
 
@@ -174,12 +194,14 @@ class PracticeSentenceService {
     ) => {
         const text = this.requireAnswer(answer);
         const item = await this.requireItem(userId, itemId);
-        const card = (await Flashcard.findOne({
-            _id: item.flashcard,
-            createBy: userId,
-        })
-            .select('back')
-            .lean()) as unknown as Pick<CardLean, 'back'> | null;
+        const card = item.flashcard
+            ? ((await Flashcard.findOne({
+                  _id: item.flashcard,
+                  createBy: userId,
+              })
+                  .select('back')
+                  .lean()) as unknown as Pick<CardLean, 'back'> | null)
+            : { back: item.meaning ?? '' };
 
         let grade;
         try {
@@ -214,6 +236,118 @@ class PracticeSentenceService {
             suggestedResult:
                 verdict !== 'incorrect' && !revealed ? 'remember' : 'forgot',
         };
+    };
+
+    /**
+     * "AI picks": the model proposes new words (avoiding every word the
+     * learner already has) with one exercise sentence each. Nothing is saved
+     * as a flashcard; the suggestions only live for a day so they can be
+     * graded, and the learner saves the ones they want.
+     */
+    public discover = async (
+        userId: string,
+        input: { topic?: unknown; level?: unknown; count?: unknown }
+    ): Promise<{ items: DiscoveredItemDTO[] }> => {
+        const topic = typeof input.topic === 'string' ? input.topic.trim() : '';
+        const level = (input.level ?? 'medium') as DiscoverLevel;
+        const count =
+            input.count === undefined ? DEFAULT_DISCOVER : Number(input.count);
+        if (
+            topic.length > MAX_TOPIC_LENGTH ||
+            !DISCOVER_LEVELS.includes(level) ||
+            !Number.isInteger(count) ||
+            count < 1 ||
+            count > MAX_DISCOVER
+        ) {
+            throw new ApiError(ErrorMessage.PRACTICE_INVALID_REQUEST);
+        }
+        if (Date.now() < this.aiCooldownUntil) {
+            throw new ApiError(ErrorMessage.PRACTICE_AI_UNAVAILABLE);
+        }
+
+        const owned = (await Flashcard.find({ createBy: userId })
+            .select('front')
+            .sort({ createdAt: -1 })
+            .limit(1000)
+            .lean()) as unknown as Array<{ front?: string }>;
+        const ownedWords = owned
+            .map((c) => c.front ?? '')
+            .filter((w) => w.trim());
+        const ownedSet = new Set(ownedWords.map((w) => normalizeWord(w)));
+
+        let words;
+        try {
+            words = await this.ai.discoverWords({
+                topic,
+                level,
+                count,
+                exclude: ownedWords.slice(0, EXCLUDE_IN_PROMPT),
+            });
+        } catch (error) {
+            console.error('Practice discovery failed:', error);
+            this.aiCooldownUntil = Date.now() + AI_COOLDOWN_MS;
+            throw new ApiError(ErrorMessage.PRACTICE_AI_UNAVAILABLE);
+        }
+
+        const seen = new Set<string>();
+        const docs = [];
+        for (const w of words) {
+            const front = w.word.trim();
+            const key = normalizeWord(front);
+            const sentence = this.validate(w.sentence);
+            if (
+                !key ||
+                front.length > MAX_WORD_LENGTH ||
+                !w.meaning.trim() ||
+                !sentence ||
+                ownedSet.has(key) ||
+                seen.has(key)
+            ) {
+                continue;
+            }
+            seen.add(key);
+            docs.push({
+                createBy: userId,
+                discovered: true,
+                word: key,
+                front,
+                meaning: w.meaning.trim(),
+                phonetic: w.phonetic.trim(),
+                vi: sentence.vi,
+                chunks: sentence.chunks,
+                references: sentence.references,
+                usedCount: 1,
+                lastServedAt: new Date(),
+                expireAt: new Date(Date.now() + DISCOVER_TTL_MS),
+            });
+            if (docs.length === count) break;
+        }
+        if (!docs.length)
+            throw new ApiError(ErrorMessage.PRACTICE_AI_UNAVAILABLE);
+
+        const inserted = (await PracticeSentence.insertMany(
+            docs
+        )) as unknown as Array<StoredSentence & { toObject?: () => unknown }>;
+        const items = inserted.map((doc) => {
+            const plain = (
+                typeof doc.toObject === 'function' ? doc.toObject() : doc
+            ) as StoredSentence;
+            const dto = this.toDTO(plain, {
+                _id: plain._id,
+                front: plain.front ?? '',
+                back: plain.meaning ?? '',
+            });
+            return {
+                ...dto,
+                flashcardId: `discover:${plain._id}`,
+                word: {
+                    front: plain.front ?? '',
+                    meaning: plain.meaning ?? '',
+                    phonetic: plain.phonetic ?? '',
+                },
+            };
+        });
+        return { items };
     };
 
     private async generateInto(

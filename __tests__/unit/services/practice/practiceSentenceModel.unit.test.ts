@@ -28,6 +28,26 @@ describe('PracticeSentence model', () => {
         expect(error?.errors[field]).toBeDefined();
     });
 
+    it('lets an AI-suggested word exist without a flashcard', () => {
+        const data: Record<string, unknown> = valid();
+        delete data.flashcard;
+        const doc = new PracticeSentence({
+            ...data,
+            discovered: true,
+            front: 'invoice',
+            meaning: 'hoá đơn',
+            expireAt: new Date(),
+        });
+        expect(doc.validateSync()).toBeUndefined();
+    });
+
+    it('expires suggestions through a TTL index', () => {
+        expect(PracticeSentence.schema.indexes()).toContainEqual([
+            { expireAt: 1 },
+            expect.objectContaining({ expireAfterSeconds: 0 }),
+        ]);
+    });
+
     it('is indexed for the per-card lookup', () => {
         const indexes = PracticeSentence.schema.indexes();
         expect(indexes).toContainEqual([
