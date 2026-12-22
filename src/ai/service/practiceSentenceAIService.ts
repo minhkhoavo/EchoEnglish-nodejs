@@ -20,25 +20,48 @@ export interface GeneratedSentence {
     vi: string;
     chunks: GeneratedChunk[];
     references: string[];
-    targetForms: string[];
 }
 
-export interface PracticeFeedbackInput {
+export interface GradeAnswerInput {
     vi: string;
     answer: string;
     targetWord: string;
-    reference: string;
+    /** What the learner noted the word means (the card back). */
+    targetMeaning: string;
+    /** Example translations; the grader accepts any correct wording. */
+    references: string[];
 }
 
-export interface PracticeFeedback {
+export type PracticeVerdict = 'correct' | 'almost' | 'incorrect';
+
+export interface PracticeMistake {
+    type: string;
+    /** Exact words from the learner's answer ('' when something is missing). */
+    wrong: string;
+    correct: string;
+    explanation: string;
+}
+
+export interface PracticeGrade {
+    verdict: PracticeVerdict;
+    /** Does the learner's English contain the target word? */
+    usedTarget: boolean;
+    /** 0-100. */
+    score: number;
+    /** Vietnamese summary. */
     feedback: string;
+    /** What the learner got right (Vietnamese). */
+    strengths: string[];
+    /** Concrete problems, most important first. */
+    mistakes: PracticeMistake[];
+    /** One improved English sentence containing the target word. */
     corrected: string;
 }
 
 // The free Gemini tier is tiny: fail fast instead of letting the SDK retry
 // for minutes while a learner stares at a spinner.
 const GENERATE_TIMEOUT_MS = 25_000;
-const FEEDBACK_TIMEOUT_MS = 20_000;
+const GRADE_TIMEOUT_MS = 20_000;
 const MAX_RETRIES = 1;
 
 const chunkSchema = z.object({
@@ -51,7 +74,6 @@ const sentenceSchema = z.object({
     vi: z.string().min(1),
     chunks: z.array(chunkSchema).optional().default([]),
     references: z.array(z.string()).default([]),
-    targetForms: z.array(z.string()).optional().default([]),
 });
 
 const generationSchema = z.object({
@@ -63,10 +85,25 @@ const generationSchema = z.object({
     ),
 });
 
-const feedbackSchema = z.object({
+const mistakeSchema = z.object({
+    type: z.string().optional().default('other'),
+    wrong: z.string().optional().default(''),
+    correct: z.string().optional().default(''),
+    explanation: z.string().min(1),
+});
+
+const gradeSchema = z.object({
+    verdict: z.enum(['correct', 'almost', 'incorrect']),
+    usedTarget: z.boolean(),
+    score: z.number().optional(),
     feedback: z.string().min(1),
+    // One malformed item must not throw away the whole grade.
+    strengths: z.array(z.unknown()).optional().default([]),
+    mistakes: z.array(z.unknown()).optional().default([]),
     corrected: z.string().optional().default(''),
 });
+
+const DEFAULT_SCORE = { correct: 92, almost: 62, incorrect: 20 } as const;
 
 const clip = (value: string, max: number) => value.trim().slice(0, max);
 
@@ -132,33 +169,68 @@ export class PracticeSentenceAIService {
         return result;
     }
 
-    async generateFeedback(
-        input: PracticeFeedbackInput
-    ): Promise<PracticeFeedback> {
+    /**
+     * The one and only grader: the LLM judges the learner's sentence against
+     * the Vietnamese original and the target word, and explains it in
+     * Vietnamese. There is deliberately no non-AI fallback.
+     */
+    async gradeAnswer(input: GradeAnswerInput): Promise<PracticeGrade> {
         const template = await promptManagerService.loadTemplate(
-            'flashcard/practice_feedback'
+            'flashcard/practice_grading'
         );
         const prompt = fill(template, {
             payload: JSON.stringify({
                 vietnameseSentence: clip(input.vi, 400),
-                learnerAnswer: clip(input.answer, 500),
                 targetWord: clip(input.targetWord, 80),
-                referenceTranslation: clip(input.reference, 400),
+                targetMeaning: clip(input.targetMeaning, 200),
+                learnerAnswer: clip(input.answer, 500),
+                exampleTranslations: input.references
+                    .slice(0, 3)
+                    .map((r) => clip(r, 400)),
             }),
         });
 
         const chain = this.client
-            .getModel(undefined, { temperature: 0.3, maxRetries: MAX_RETRIES })
+            .getModel(undefined, { temperature: 0.2, maxRetries: MAX_RETRIES })
             .pipe(new JsonOutputParser<Record<string, unknown>>());
         const raw = await chain.invoke(prompt, {
-            signal: AbortSignal.timeout(FEEDBACK_TIMEOUT_MS),
+            signal: AbortSignal.timeout(GRADE_TIMEOUT_MS),
         });
 
-        const parsed = feedbackSchema.safeParse(raw);
+        const parsed = gradeSchema.safeParse(raw);
         if (!parsed.success) {
-            throw new Error('Practice feedback returned bad JSON');
+            throw new Error('Practice grading returned bad JSON');
         }
-        return parsed.data;
+        const g = parsed.data;
+        const strengths = g.strengths
+            .filter((x): x is string => typeof x === 'string' && !!x.trim())
+            .map((x) => clip(x, 300))
+            .slice(0, 4);
+        const mistakes: PracticeMistake[] = [];
+        for (const candidate of g.mistakes) {
+            const m = mistakeSchema.safeParse(candidate);
+            if (!m.success) continue;
+            mistakes.push({
+                type: clip(m.data.type, 30).toLowerCase() || 'other',
+                wrong: clip(m.data.wrong, 200),
+                correct: clip(m.data.correct, 200),
+                explanation: clip(m.data.explanation, 400),
+            });
+            if (mistakes.length === 6) break;
+        }
+        const score =
+            typeof g.score === 'number' && Number.isFinite(g.score)
+                ? Math.min(100, Math.max(0, Math.round(g.score)))
+                : DEFAULT_SCORE[g.verdict];
+        return {
+            verdict: g.verdict,
+            usedTarget: g.usedTarget,
+            score,
+            feedback: g.feedback,
+            strengths,
+            mistakes,
+            corrected: g.corrected,
+        };
     }
 }
 

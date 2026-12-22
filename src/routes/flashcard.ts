@@ -3,7 +3,7 @@ import FlashcardController from '~/controllers/flashcardController.js';
 import CategoryFlashcardController from '../controllers/categoryFlashcardController.js';
 import PracticeSentenceController from '~/controllers/practiceSentenceController.js';
 import {
-    practiceFeedbackLimiter,
+    practiceCheckLimiter,
     practiceGenerationLimiter,
 } from '~/middleware/rateLimiter.js';
 
@@ -22,11 +22,10 @@ router.post(
     practiceGenerationLimiter,
     PracticeSentenceController.getSentences
 );
-router.post('/practice/check', PracticeSentenceController.check);
 router.post(
-    '/practice/feedback',
-    practiceFeedbackLimiter,
-    PracticeSentenceController.feedback
+    '/practice/check',
+    practiceCheckLimiter,
+    PracticeSentenceController.check
 );
 router.post('/:id/review', FlashcardController.reviewFlashcard);
 router.put('/:id', FlashcardController.updateFlashcard);

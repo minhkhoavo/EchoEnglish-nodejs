@@ -6,14 +6,6 @@ import {
     PracticeSentenceAIService,
     GeneratedSentence,
 } from '~/ai/service/practiceSentenceAIService.js';
-import {
-    gradeAnswer,
-    matchTarget,
-    normalizeText,
-    suggestReviewResult,
-    tokenize,
-} from '~/services/practice/answerGrader.js';
-import { findLibraryExample } from '~/services/practice/libraryExamples.js';
 import { ApiError } from '~/middleware/apiError.js';
 import { ErrorMessage } from '~/enum/errorMessage.js';
 
@@ -30,6 +22,15 @@ const AI_COOLDOWN_MS = 60_000;
 /** Cards whose front is longer than this are sentences, not vocabulary. */
 const MAX_WORD_LENGTH = 60;
 
+/** Lower-case and drop punctuation, to compare words and sentences. */
+export const normalizeText = (input: string) =>
+    input
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
 interface CardLean {
     _id: mongoose.Types.ObjectId;
     front: string;
@@ -44,7 +45,6 @@ interface StoredSentence {
     vi: string;
     chunks: Array<{ vi: string; en?: string; isTarget?: boolean }>;
     references: string[];
-    targetForms: string[];
     usedCount?: number;
     lastServedAt?: Date;
 }
@@ -69,7 +69,7 @@ class PracticeSentenceService {
     constructor(
         private readonly ai: Pick<
             PracticeSentenceAIService,
-            'generateSentences' | 'generateFeedback'
+            'generateSentences' | 'gradeAnswer'
         > = practiceSentenceAIService
     ) {}
 
@@ -161,7 +161,11 @@ class PracticeSentenceService {
         return { items, unavailable };
     };
 
-    /** Deterministic grading; never calls the LLM. */
+    /**
+     * Grades the learner's sentence with the LLM. There is no non-AI
+     * fallback: when the model fails the learner gets a retryable 503 and can
+     * try again or skip the exercise.
+     */
     public checkAnswer = async (
         userId: string,
         itemId: unknown,
@@ -170,45 +174,46 @@ class PracticeSentenceService {
     ) => {
         const text = this.requireAnswer(answer);
         const item = await this.requireItem(userId, itemId);
+        const card = (await Flashcard.findOne({
+            _id: item.flashcard,
+            createBy: userId,
+        })
+            .select('back')
+            .lean()) as unknown as Pick<CardLean, 'back'> | null;
 
-        const grade = gradeAnswer({
-            answer: text,
-            references: item.references,
-            target: { word: item.word, forms: item.targetForms },
-        });
-        return {
-            ...grade,
-            references: item.references,
-            suggestedResult: suggestReviewResult(
-                grade,
-                revealedTarget === true
-            ),
-        };
-    };
-
-    /** Optional, explicit AI feedback; failures surface as a retryable 503. */
-    public getFeedback = async (
-        userId: string,
-        itemId: unknown,
-        answer: unknown
-    ) => {
-        const text = this.requireAnswer(answer);
-        const item = await this.requireItem(userId, itemId);
-        if (Date.now() < this.aiCooldownUntil) {
-            throw new ApiError(ErrorMessage.PRACTICE_AI_UNAVAILABLE);
-        }
+        let grade;
         try {
-            return await this.ai.generateFeedback({
+            grade = await this.ai.gradeAnswer({
                 vi: item.vi,
                 answer: text,
                 targetWord: item.word,
-                reference: item.references[0] ?? '',
+                targetMeaning: card?.back ?? '',
+                references: item.references,
             });
         } catch (error) {
-            console.error('Practice feedback failed:', error);
-            this.aiCooldownUntil = Date.now() + AI_COOLDOWN_MS;
+            console.error('Practice grading failed:', error);
             throw new ApiError(ErrorMessage.PRACTICE_AI_UNAVAILABLE);
         }
+
+        // The exercise is "use this word": a sentence without it can never
+        // pass, whatever the model's overall impression was.
+        const verdict = grade.usedTarget ? grade.verdict : 'incorrect';
+        const revealed = revealedTarget === true;
+        return {
+            verdict,
+            usedTarget: grade.usedTarget,
+            // A sentence without the word is capped, like its verdict.
+            score: grade.usedTarget ? grade.score : Math.min(grade.score, 30),
+            feedback: grade.feedback,
+            strengths: grade.strengths,
+            mistakes: grade.mistakes,
+            corrected: grade.corrected,
+            modelAnswer: item.references[0] ?? grade.corrected,
+            // Remembering is about the word: a flawed sentence that used it
+            // properly is still a remember; revealing it never is.
+            suggestedResult:
+                verdict !== 'incorrect' && !revealed ? 'remember' : 'forgot',
+        };
     };
 
     private async generateInto(
@@ -243,19 +248,10 @@ class PracticeSentenceService {
             const word = normalizeWord(card.front);
             const have = pool.get(id)?.length ?? 0;
             const room = Math.max(MAX_PER_CARD - have, 0);
-            let valid: Array<GeneratedSentence & { source: 'ai' | 'library' }> =
-                (generated.get(id) ?? [])
-                    .map((s) => this.validate(word, s))
-                    .filter((s): s is GeneratedSentence => s !== null)
-                    .slice(0, room)
-                    .map((s) => ({ ...s, source: 'ai' as const }));
-
-            // Nothing from the LLM and nothing cached: fall back to the
-            // library's own example pair so the exercise still works.
-            if (valid.length === 0 && have === 0) {
-                const fallback = this.libraryFallback(word);
-                if (fallback) valid = [fallback];
-            }
+            const valid = (generated.get(id) ?? [])
+                .map((s) => this.validate(s))
+                .filter((s): s is GeneratedSentence => s !== null)
+                .slice(0, room);
 
             for (const sentence of valid) {
                 docs.push({
@@ -265,8 +261,6 @@ class PracticeSentenceService {
                     vi: sentence.vi,
                     chunks: sentence.chunks,
                     references: sentence.references,
-                    targetForms: sentence.targetForms,
-                    source: sentence.source,
                     usedCount: 0,
                 });
             }
@@ -285,44 +279,19 @@ class PracticeSentenceService {
         }
     }
 
-    private libraryFallback(
-        word: string
-    ): (GeneratedSentence & { source: 'library' }) | null {
-        const example = findLibraryExample(word);
-        if (!example) return null;
-        // Library examples carry no chunk glosses; hints fall back to the
-        // card's own meaning and the first-letter ladder in the client.
-        const validated = this.validate(word, {
-            vi: example.vi,
-            chunks: [],
-            references: [example.en],
-            targetForms: [],
-        });
-        return validated ? { ...validated, source: 'library' } : null;
-    }
-
     /**
-     * Never trust the model blindly: keep only references that really contain
-     * the target word, and only chunks that reproduce the sentence.
+     * Shape-check the model output: it needs example translations, and the
+     * chunks (tap-for-meaning hints) must reproduce the sentence or are
+     * dropped. Whether a sentence really exercises the word is left to the
+     * model's instructions and to the AI grader.
      */
-    private validate(
-        word: string,
-        sentence: GeneratedSentence
-    ): GeneratedSentence | null {
-        const forms = sentence.targetForms
-            .map((f) => normalizeText(f))
-            .filter(Boolean);
+    private validate(sentence: GeneratedSentence): GeneratedSentence | null {
         const references = sentence.references
             .map((r) => r.trim())
-            .filter((r) => {
-                if (!r) return false;
-                // A reference must contain the word itself, not a near-miss.
-                const { match } = matchTarget(tokenize(r), { word, forms });
-                return match === 'exact' || match === 'inflected';
-            });
-        if (references.length === 0) return null;
-
+            .filter(Boolean);
         const vi = sentence.vi.trim();
+        if (!vi || references.length === 0) return null;
+
         const joined = sentence.chunks.map((c) => c.vi).join(' ');
         const chunksOk =
             sentence.chunks.length > 0 &&
@@ -339,7 +308,7 @@ class PracticeSentenceService {
                   };
               })
             : [];
-        return { vi, chunks, references, targetForms: forms };
+        return { vi, chunks, references };
     }
 
     private pickLeastServed(items: StoredSentence[]): StoredSentence {

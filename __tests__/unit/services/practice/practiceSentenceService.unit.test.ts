@@ -4,15 +4,12 @@ import { Flashcard } from '~/models/flashcardModel.js';
 import { PracticeSentence } from '~/models/practiceSentenceModel.js';
 import { PracticeSentenceService } from '~/services/practiceSentenceService.js';
 import { ApiError } from '~/middleware/apiError.js';
-import { findLibraryExample } from '~/services/practice/libraryExamples.js';
 
 jest.mock('~/models/flashcardModel.js');
 jest.mock('~/models/practiceSentenceModel.js');
-jest.mock('~/services/practice/libraryExamples.js');
 
 const mockedFlashcard = Flashcard as jest.Mocked<typeof Flashcard>;
 const mockedSentence = PracticeSentence as jest.Mocked<typeof PracticeSentence>;
-const mockedLibrary = findLibraryExample as jest.Mock;
 
 const oid = () => new mongoose.Types.ObjectId();
 const USER = String(oid());
@@ -42,7 +39,6 @@ const stored = (c: { _id: any; front: string }, over: any = {}) => ({
         { vi: 'hợp đồng.', en: 'contract', isTarget: true },
     ],
     references: ['The company signed the contract.'],
-    targetForms: ['contract'],
     usedCount: 0,
     ...over,
 });
@@ -55,22 +51,20 @@ const generated = (over: any = {}) => ({
         { vi: 'hợp đồng.', en: 'contract', isTarget: true },
     ],
     references: ['The company signed the contract.'],
-    targetForms: ['contract', 'contracts'],
     ...over,
 });
 
 describe('PracticeSentenceService', () => {
-    let ai: { generateSentences: jest.Mock; generateFeedback: jest.Mock };
+    let ai: { generateSentences: jest.Mock; gradeAnswer: jest.Mock };
     let service: PracticeSentenceService;
 
     beforeEach(() => {
         jest.clearAllMocks();
         ai = {
             generateSentences: jest.fn(),
-            generateFeedback: jest.fn(),
+            gradeAnswer: jest.fn(),
         };
         service = new PracticeSentenceService(ai);
-        mockedLibrary.mockReturnValue(null);
         (mockedSentence.updateMany as jest.Mock).mockResolvedValue({});
         (mockedSentence.deleteMany as jest.Mock).mockResolvedValue({});
         (mockedSentence.insertMany as jest.Mock).mockImplementation(
@@ -166,23 +160,14 @@ describe('PracticeSentenceService', () => {
             expect(mockedSentence.insertMany).toHaveBeenCalledTimes(1);
         });
 
-        it('drops model output whose references lack the target word', async () => {
+        it('drops model output that has no example translation', async () => {
             const c = card('contract');
             (mockedFlashcard.find as jest.Mock).mockReturnValue(
                 queryResult([c])
             );
             (mockedSentence.find as jest.Mock).mockReturnValue(queryResult([]));
             ai.generateSentences.mockResolvedValue(
-                new Map([
-                    [
-                        String(c._id),
-                        [
-                            generated({
-                                references: ['The company signed the deal.'],
-                            }),
-                        ],
-                    ],
-                ])
+                new Map([[String(c._id), [generated({ references: ['  '] })]]])
             );
 
             const res = await service.getPracticeSentences(USER, [
@@ -304,7 +289,7 @@ describe('PracticeSentenceService', () => {
         });
     });
 
-    describe('getPracticeSentences – resilience when the LLM is down', () => {
+    describe('getPracticeSentences – when the LLM is down', () => {
         const food = card('food', 'đồ ăn');
         const setup = () => {
             (mockedFlashcard.find as jest.Mock).mockReturnValue(
@@ -313,44 +298,17 @@ describe('PracticeSentenceService', () => {
             (mockedSentence.find as jest.Mock).mockReturnValue(queryResult([]));
         };
 
-        it('falls back to the library example pair', async () => {
+        it('has no non-AI fallback: the card is simply unavailable', async () => {
             setup();
             ai.generateSentences.mockRejectedValue(new Error('402'));
             jest.spyOn(console, 'error').mockImplementation(() => undefined);
-            mockedLibrary.mockReturnValue({
-                vi: 'Nhà hàng này phục vụ đồ ăn ngon.',
-                en: 'This restaurant serves delicious food.',
-            });
-
-            const res = await service.getPracticeSentences(USER, [
-                String(food._id),
-            ]);
-
-            expect(res.unavailable).toEqual([]);
-            expect(res.items[0].vi).toBe('Nhà hàng này phục vụ đồ ăn ngon.');
-            expect(res.items[0].chunks).toEqual([]);
-            const saved = (mockedSentence.insertMany as jest.Mock).mock
-                .calls[0][0][0];
-            expect(saved.source).toBe('library');
-            expect(saved.references).toEqual([
-                'This restaurant serves delicious food.',
-            ]);
-        });
-
-        it('ignores a library example that does not contain the word', async () => {
-            setup();
-            ai.generateSentences.mockRejectedValue(new Error('402'));
-            jest.spyOn(console, 'error').mockImplementation(() => undefined);
-            mockedLibrary.mockReturnValue({
-                vi: 'Tôi thích bánh mì.',
-                en: 'I like bread.',
-            });
 
             const res = await service.getPracticeSentences(USER, [
                 String(food._id),
             ]);
             expect(res.items).toEqual([]);
             expect(res.unavailable).toEqual([String(food._id)]);
+            expect(mockedSentence.insertMany).not.toHaveBeenCalled();
         });
 
         it('stops calling the LLM for a while after it fails', async () => {
@@ -369,118 +327,129 @@ describe('PracticeSentenceService', () => {
             later.mockRestore();
             expect(ai.generateSentences).toHaveBeenCalledTimes(2);
         });
-
-        it('refuses AI feedback instantly during the cooldown', async () => {
-            setup();
-            ai.generateSentences.mockRejectedValue(new Error('402'));
-            jest.spyOn(console, 'error').mockImplementation(() => undefined);
-            await service.getPracticeSentences(USER, [String(food._id)]);
-
-            (mockedSentence.findOne as jest.Mock).mockReturnValue(
-                queryResult(stored(food))
-            );
-            await expect(
-                service.getFeedback(USER, String(oid()), 'some answer here')
-            ).rejects.toMatchObject({ status: 503 });
-            expect(ai.generateFeedback).not.toHaveBeenCalled();
-        });
     });
 
-    describe('checkAnswer', () => {
-        it('grades deterministically and suggests a review result', async () => {
-            const c = card('contract');
-            const item = stored(c);
+    describe('checkAnswer (AI-graded)', () => {
+        const contract = card('contract', 'hợp đồng');
+        const item = stored(contract);
+        const grade = (over: any = {}) => ({
+            verdict: 'correct',
+            usedTarget: true,
+            score: 95,
+            feedback: 'Câu dịch chính xác.',
+            strengths: ['Dùng đúng thì quá khứ "signed".'],
+            mistakes: [],
+            corrected: 'The company signed a contract.',
+            ...over,
+        });
+
+        beforeEach(() => {
             (mockedSentence.findOne as jest.Mock).mockReturnValue(
                 queryResult(item)
             );
-
-            const res = await service.checkAnswer(
-                USER,
-                String(item._id),
-                'The company signed a contract.',
-                false
+            (mockedFlashcard.findOne as jest.Mock).mockReturnValue(
+                queryResult({ back: 'hợp đồng' })
             );
-            expect(res.verdict).toBe('correct');
+        });
+
+        const check = (answer: unknown, revealed = false) =>
+            service.checkAnswer(USER, String(item._id), answer, revealed);
+
+        it('asks the AI with the sentence, target word and card meaning', async () => {
+            ai.gradeAnswer.mockResolvedValue(grade());
+            const res = await check('The company signed a contract.');
+
+            expect(ai.gradeAnswer).toHaveBeenCalledWith({
+                vi: item.vi,
+                answer: 'The company signed a contract.',
+                targetWord: 'contract',
+                targetMeaning: 'hợp đồng',
+                references: item.references,
+            });
+            expect(res).toEqual({
+                verdict: 'correct',
+                usedTarget: true,
+                score: 95,
+                feedback: 'Câu dịch chính xác.',
+                strengths: ['Dùng đúng thì quá khứ "signed".'],
+                mistakes: [],
+                corrected: 'The company signed a contract.',
+                modelAnswer: item.references[0],
+                suggestedResult: 'remember',
+            });
+        });
+
+        it('suggests "remember" for an almost-right sentence that used the word', async () => {
+            ai.gradeAnswer.mockResolvedValue(grade({ verdict: 'almost' }));
+            const res = await check('Company signed contract.');
+            expect(res.verdict).toBe('almost');
             expect(res.suggestedResult).toBe('remember');
-            expect(res.references).toEqual(item.references);
-            expect(ai.generateFeedback).not.toHaveBeenCalled();
+        });
+
+        it('never lets a sentence without the target word pass', async () => {
+            ai.gradeAnswer.mockResolvedValue(
+                grade({ verdict: 'correct', usedTarget: false })
+            );
+            const res = await check('The company signed the deal.');
+            expect(res.verdict).toBe('incorrect');
+            expect(res.score).toBeLessThanOrEqual(30);
+            expect(res.suggestedResult).toBe('forgot');
         });
 
         it('suggests "forgot" once the target word was revealed', async () => {
-            const c = card('contract');
-            const item = stored(c);
-            (mockedSentence.findOne as jest.Mock).mockReturnValue(
-                queryResult(item)
-            );
-            const res = await service.checkAnswer(
-                USER,
-                String(item._id),
-                'The company signed a contract.',
-                true
-            );
+            ai.gradeAnswer.mockResolvedValue(grade());
+            const res = await check('The company signed a contract.', true);
             expect(res.verdict).toBe('correct');
             expect(res.suggestedResult).toBe('forgot');
+        });
+
+        it('suggests "forgot" for a wrong meaning even if the word was used', async () => {
+            ai.gradeAnswer.mockResolvedValue(grade({ verdict: 'incorrect' }));
+            const res = await check('I like contract.');
+            expect(res.suggestedResult).toBe('forgot');
+        });
+
+        it('has no non-AI fallback: an AI failure is a retryable 503', async () => {
+            ai.gradeAnswer.mockRejectedValue(new Error('402'));
+            jest.spyOn(console, 'error').mockImplementation(() => undefined);
+            await expect(check('anything here')).rejects.toMatchObject({
+                status: 503,
+            });
+        });
+
+        it('still grades when the card was deleted meanwhile', async () => {
+            (mockedFlashcard.findOne as jest.Mock).mockReturnValue(
+                queryResult(null)
+            );
+            ai.gradeAnswer.mockResolvedValue(grade());
+            await check('The company signed a contract.');
+            expect(ai.gradeAnswer).toHaveBeenCalledWith(
+                expect.objectContaining({ targetMeaning: '' })
+            );
         });
 
         it('404s for an item that is not the caller’s', async () => {
             (mockedSentence.findOne as jest.Mock).mockReturnValue(
                 queryResult(null)
             );
-            await expect(
-                service.checkAnswer(
-                    USER,
-                    String(oid()),
-                    'hello there you',
-                    false
-                )
-            ).rejects.toMatchObject({ status: 404 });
+            await expect(check('hello there you')).rejects.toMatchObject({
+                status: 404,
+            });
+            expect(ai.gradeAnswer).not.toHaveBeenCalled();
         });
 
         it.each([
             ['empty', '   '],
             ['not a string', 42],
             ['too long', 'a'.repeat(501)],
-        ])('rejects an answer that is %s', async (_l, answer) => {
-            await expect(
-                service.checkAnswer(USER, String(oid()), answer, false)
-            ).rejects.toMatchObject({ status: 400 });
-        });
-    });
-
-    describe('getFeedback', () => {
-        it('returns the AI feedback', async () => {
-            const item = stored(card('contract'));
-            (mockedSentence.findOne as jest.Mock).mockReturnValue(
-                queryResult(item)
-            );
-            ai.generateFeedback.mockResolvedValue({
-                feedback: 'Tốt',
-                corrected: 'The company signed a contract.',
-            });
-            const res = await service.getFeedback(
-                USER,
-                String(item._id),
-                'Company sign contract'
-            );
-            expect(res.corrected).toContain('contract');
-            expect(ai.generateFeedback).toHaveBeenCalledWith(
-                expect.objectContaining({
-                    answer: 'Company sign contract',
-                    targetWord: 'contract',
-                })
-            );
-        });
-
-        it('maps AI failure to a retryable 503', async () => {
-            const item = stored(card('contract'));
-            (mockedSentence.findOne as jest.Mock).mockReturnValue(
-                queryResult(item)
-            );
-            ai.generateFeedback.mockRejectedValue(new Error('quota'));
-            jest.spyOn(console, 'error').mockImplementation(() => undefined);
-            await expect(
-                service.getFeedback(USER, String(item._id), 'anything here')
-            ).rejects.toMatchObject({ status: 503 });
-        });
+        ])(
+            'rejects an answer that is %s without calling the AI',
+            async (_l, answer) => {
+                await expect(check(answer)).rejects.toMatchObject({
+                    status: 400,
+                });
+                expect(ai.gradeAnswer).not.toHaveBeenCalled();
+            }
+        );
     });
 });

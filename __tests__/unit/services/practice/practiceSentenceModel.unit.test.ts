@@ -11,7 +11,6 @@ describe('PracticeSentence model', () => {
         vi: 'Công ty đã ký hợp đồng.',
         chunks: [{ vi: 'hợp đồng', en: 'contract', isTarget: true }],
         references: ['The company signed the contract.'],
-        targetForms: ['contract'],
     });
 
     it('accepts a complete document and applies defaults', () => {
@@ -19,7 +18,6 @@ describe('PracticeSentence model', () => {
         expect(doc.validateSync()).toBeUndefined();
         const plain = doc.toObject();
         expect(plain.usedCount).toBe(0);
-        expect(plain.source).toBe('ai');
         expect(plain.chunks[0]).not.toHaveProperty('_id');
     });
 
@@ -28,14 +26,6 @@ describe('PracticeSentence model', () => {
         delete data[field];
         const error = new PracticeSentence(data).validateSync();
         expect(error?.errors[field]).toBeDefined();
-    });
-
-    it('rejects an unknown source', () => {
-        const error = new PracticeSentence({
-            ...valid(),
-            source: 'magic',
-        }).validateSync();
-        expect(error?.errors.source).toBeDefined();
     });
 
     it('is indexed for the per-card lookup', () => {

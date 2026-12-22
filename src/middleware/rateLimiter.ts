@@ -26,15 +26,15 @@ export const practiceGenerationLimiter = rateLimit({
     },
 });
 
-/** Optional AI feedback is the most expensive call: tighter cap. */
-export const practiceFeedbackLimiter = rateLimit({
+/** Every check is an LLM call (it is the grader): cap it per user. */
+export const practiceCheckLimiter = rateLimit({
     windowMs: 10 * 60 * 1000,
-    limit: 20,
+    limit: 80,
     keyGenerator: perUser,
     standardHeaders: true,
     legacyHeaders: false,
     message: {
         message:
-            'Too many feedback requests, please try again in a few minutes.',
+            'Too many answers checked, please try again in a few minutes.',
     },
 });
